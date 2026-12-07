@@ -1,0 +1,45 @@
+name: Build patched FSR frame generation DLL
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout this repo (contains the patch)
+        uses: actions/checkout@v4
+
+      - name: Checkout AMD FidelityFX SDK v1.1.4
+        uses: actions/checkout@v4
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+          ref: v1.1.4
+          path: sdk-src
+
+      - name: Apply the ffx15 patch
+        shell: bash
+        run: |
+          cd sdk-src
+          git apply --whitespace=nowarn ../ffx15_swapchain.patch
+          git diff --stat
+
+      - name: Build the FFX API DLL
+        shell: cmd
+        working-directory: sdk-src/ffx-api
+        run: call BuildFfxApiDll.bat < NUL
+
+      - name: Collect the built DLL
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $found = Get-ChildItem -Recurse -Path sdk-src -Filter 'amd_fidelityfx*.dll' |
+                   Where-Object { $_.FullName -notmatch 'PrebuiltSignedDLL' }
+          $found | ForEach-Object { Write-Host "found: $($_.FullName)"; Copy-Item $_.FullName out/ }
+          if (-not (Test-Path out/*.dll)) { throw 'no amd_fidelityfx*.dll was produced - check the Build step log' }
+
+      - name: Upload the DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffx15-dll
+          path: out/
