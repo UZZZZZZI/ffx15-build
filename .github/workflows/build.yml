@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           cd sdk-src
-          git apply --whitespace=nowarn ../ffx15_swapchain.patch
+          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_swapchain.patch
           git diff --stat
 
       - name: Build the FFX API DLL
