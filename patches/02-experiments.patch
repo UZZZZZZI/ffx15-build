@@ -1,0 +1,273 @@
+diff --git a/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp b/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
+index 469b529..b0593c3 100644
+--- a/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
++++ b/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
+@@ -48,6 +48,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdarg.h>
+ #pragma warning(push)
+ #pragma warning(disable : 4996)
+ namespace ffx15
+@@ -58,6 +59,14 @@ namespace ffx15
+         int  length;
+         int  logEnabled;
+         char logPath[MAX_PATH];
++
++        // ---- experiments (all off by default; see ffx15.ini keys) ----
++        int    queueMode;   // 0 = as the game asks, 1 = force async compute queue, 2 = force game queue
++        int    hybridSpin;  // -1 = untouched, 0 = off, 1 = on  (presenter thread spin/sleep mix)
++        int    fenceWait;   // -1 = untouched, 0 = spin on fences, 1 = sleep on fences
++        double marginMs;    // < 0 = untouched (pacing safety margin in ms)
++        double variance;    // < 0 = untouched (pacing variance factor)
++        int    diag;        // 1 = extra log lines: per-second wait times
+     };
+ 
+     static Settings& settings()
+@@ -105,12 +114,50 @@ namespace ffx15
+             }
+             s.length = n;
+ 
++            // experiments
++            s.queueMode  = 0;
++            s.hybridSpin = -1;
++            s.fenceWait  = -1;
++            s.marginMs   = -1.0;
++            s.variance   = -1.0;
++
++            char opt[64] = {};
++            GetPrivateProfileStringA("ffx15", "queue", "", opt, sizeof(opt), ini);
++            if (GetEnvironmentVariableA("FFX15_QUEUE", env, sizeof(env)) > 0) strncpy(opt, env, sizeof(opt) - 1);
++            if (_stricmp(opt, "async") == 0) s.queueMode = 1;
++            else if (_stricmp(opt, "game") == 0) s.queueMode = 2;
++
++            opt[0] = 0;
++            GetPrivateProfileStringA("ffx15", "spin", "", opt, sizeof(opt), ini);
++            if (GetEnvironmentVariableA("FFX15_SPIN", env, sizeof(env)) > 0) strncpy(opt, env, sizeof(opt) - 1);
++            if (_stricmp(opt, "hybrid") == 0) s.hybridSpin = 1;
++            else if (_stricmp(opt, "spin") == 0) s.hybridSpin = 0;
++
++            opt[0] = 0;
++            GetPrivateProfileStringA("ffx15", "fencewait", "", opt, sizeof(opt), ini);
++            if (GetEnvironmentVariableA("FFX15_FENCEWAIT", env, sizeof(env)) > 0) strncpy(opt, env, sizeof(opt) - 1);
++            if (_stricmp(opt, "event") == 0) s.fenceWait = 1;
++            else if (_stricmp(opt, "spin") == 0) s.fenceWait = 0;
++
++            opt[0] = 0;
++            GetPrivateProfileStringA("ffx15", "margin_ms", "", opt, sizeof(opt), ini);
++            if (GetEnvironmentVariableA("FFX15_MARGIN_MS", env, sizeof(env)) > 0) strncpy(opt, env, sizeof(opt) - 1);
++            if (opt[0]) s.marginMs = atof(opt);
++
++            opt[0] = 0;
++            GetPrivateProfileStringA("ffx15", "variance", "", opt, sizeof(opt), ini);
++            if (GetEnvironmentVariableA("FFX15_VARIANCE", env, sizeof(env)) > 0) strncpy(opt, env, sizeof(opt) - 1);
++            if (opt[0]) s.variance = atof(opt);
++
++            s.diag = GetPrivateProfileIntA("ffx15", "diag", 0, ini);
++            if (GetEnvironmentVariableA("FFX15_DIAG", env, sizeof(env)) > 0) s.diag = atoi(env);
++
+             if (s.logEnabled)
+             {
+                 FILE* f = fopen(s.logPath, "w");
+                 if (f)
+                 {
+-                    fprintf(f, "ffx15 swapchain patch active, pattern=%s\n", s.pattern);
++                    fprintf(f, "ffx15 swapchain patch active, pattern=%s queue=%d spin=%d fencewait=%d margin_ms=%.2f variance=%.2f diag=%d\n", s.pattern, s.queueMode, s.hybridSpin, s.fenceWait, s.marginMs, s.variance, s.diag);
+                     fclose(f);
+                 }
+             }
+@@ -150,6 +197,91 @@ namespace ffx15
+         }
+         return present;
+     }
++
++    // ---- diagnostics and experiment helpers ----
++    static int64_t qpcNow()
++    {
++        LARGE_INTEGER t;
++        QueryPerformanceCounter(&t);
++        return t.QuadPart;
++    }
++
++    static double qpcToMs(int64_t delta)
++    {
++        static double msPerTick = 0.0;
++        if (msPerTick == 0.0)
++        {
++            LARGE_INTEGER f;
++            QueryPerformanceFrequency(&f);
++            msPerTick = 1000.0 / double(f.QuadPart);
++        }
++        return double(delta) * msPerTick;
++    }
++
++    static void logLine(const char* fmt, ...)
++    {
++        Settings& s = settings();
++        if (!s.logEnabled)
++            return;
++        FILE* f = fopen(s.logPath, "a");
++        if (!f)
++            return;
++        va_list ap;
++        va_start(ap, fmt);
++        vfprintf(f, fmt, ap);
++        va_end(ap);
++        fclose(f);
++    }
++
++    struct WaitStats
++    {
++        int64_t comp, interp, buffer, total, windowStart;
++        UINT    frames;
++    };
++
++    static WaitStats& waitStats()
++    {
++        static WaitStats w = {};
++        return w;
++    }
++
++    // Called at the end of every Present. Prints, once per second, how long the game thread
++    // spent blocked in each of the three waits inside Present (ms per frame).
++    static void presentEnd(int64_t startQpc)
++    {
++        Settings& s = settings();
++        if (!s.logEnabled || !s.diag)
++            return;
++        WaitStats&    w   = waitStats();
++        const int64_t now = qpcNow();
++        w.total += now - startQpc;
++        w.frames++;
++        if (w.windowStart == 0)
++            w.windowStart = now;
++        if (qpcToMs(now - w.windowStart) >= 1000.0 && w.frames > 0)
++        {
++            const double n = double(w.frames);
++            logLine("waits ms/frame: compFence=%.2f interpEvent=%.2f bufferFence=%.2f inPresent=%.2f (presents=%u)\n",
++                    qpcToMs(w.comp) / n, qpcToMs(w.interp) / n, qpcToMs(w.buffer) / n, qpcToMs(w.total) / n, w.frames);
++            w             = WaitStats{};
++            w.windowStart = now;
++        }
++    }
++
++    // Experiment: override the swapchain's pacing tunables (applied every Present, so a later
++    // call by the game cannot undo them).
++    static void applyPacingOverrides(FrameinterpolationPresentInfo& p)
++    {
++        const Settings& s = settings();
++        if (s.hybridSpin >= 0)
++            p.allowHybridSpin = (s.hybridSpin != 0);
++        if (s.fenceWait >= 0)
++            p.allowWaitForSingleObjectOnFence = (s.fenceWait != 0);
++        if (s.marginMs >= 0.0)
++            p.safetyMarginInSec = s.marginMs / 1000.0;
++        if (s.variance >= 0.0)
++            p.varianceFactor = s.variance;
++    }
+ }  // namespace ffx15
+ #pragma warning(pop)
+ 
+@@ -817,6 +949,7 @@ HRESULT FrameInterpolationSwapChainDX12::init(HWND
+ 
+     // store values we modify, to return when application asks for info
+     gameBufferCount    = desc->BufferCount;
++    ffx15::logLine("swapchain init t=%llu: %ux%u buffers=%u\n", (unsigned long long)GetTickCount64(), desc->Width, desc->Height, desc->BufferCount);
+     gameFlags          = desc->Flags;
+     gameSwapEffect     = desc->SwapEffect;
+ 
+@@ -1071,6 +1204,19 @@ void FrameInterpolationSwapChainDX12::setFrameGenerationConfig(FfxFrameGeneratio
+     void*                  inputPresentCallbackCtx = (nullptr != config->presentCallback) ? config->presentCallbackContext : nullptr;
+     ID3D12CommandQueue*    inputInterpolationQueue = config->allowAsyncWorkloads ? presentInfo.asyncComputeQueue : presentInfo.gameQueue;
+ 
++    // FFX15 experiment: force the interpolation queue (queue=async or queue=game)
++    switch (ffx15::settings().queueMode)
++    {
++    case 1:
++        inputInterpolationQueue = presentInfo.asyncComputeQueue;
++        break;
++    case 2:
++        inputInterpolationQueue = presentInfo.gameQueue;
++        break;
++    default:
++        break;
++    }
++
+     // if this is called externally just copy the new config to the internal copy to avoid potentially stalling on criticalSection
+     if (!applyChangesNow)
+     {  
+@@ -1100,6 +1246,11 @@ void FrameInterpolationSwapChainDX12::setFrameGenerationConfig(FfxFrameGeneratio
+ 
+         if (presentInfo.interpolationQueue != inputInterpolationQueue)
+         {
++            ffx15::logLine("config t=%llu: interpolation queue -> %s (game asked allowAsyncWorkloads=%d, ffx15 queueMode=%d) [waitForPresents]\n",
++                           (unsigned long long)GetTickCount64(),
++                           inputInterpolationQueue == presentInfo.asyncComputeQueue ? "async compute" : "game queue",
++                           config->allowAsyncWorkloads ? 1 : 0,
++                           ffx15::settings().queueMode);
+             waitForPresents();
+             discardOutstandingInterpolationCommandLists();
+ 
+@@ -1113,6 +1264,13 @@ void FrameInterpolationSwapChainDX12::setFrameGenerationConfig(FfxFrameGeneratio
+             frameGenerationCallback != config->frameGenerationCallback || configFlags != (FfxFsr3FrameGenerationFlags)config->flags ||
+             presentCallbackContext != inputPresentCallbackCtx || frameGenerationCallbackContext != config->frameGenerationCallbackContext)
+         {
++            ffx15::logLine("config t=%llu: reconfigure enabled %d->%d genCallbackChanged=%d presentCallbackChanged=%d flagsChanged=%d [waitForPresents]\n",
++                           (unsigned long long)GetTickCount64(),
++                           interpolationEnabled ? 1 : 0,
++                           config->frameGenerationEnabled ? 1 : 0,
++                           frameGenerationCallback != config->frameGenerationCallback ? 1 : 0,
++                           presentCallback != inputPresentCallback ? 1 : 0,
++                           configFlags != (FfxFsr3FrameGenerationFlags)config->flags ? 1 : 0);
+             waitForPresents();
+             presentCallback                = inputPresentCallback;
+             presentCallbackContext         = inputPresentCallbackCtx;
+@@ -1537,6 +1695,8 @@ void FrameInterpolationSwapChainDX12::presentInterpolated(UINT SyncInterval, UIN
+ {
+     const bool bVsync = SyncInterval > 0;
+ 
++    ffx15::applyPacingOverrides(presentInfo);
++
+     // interpolation needs to wait for the game queue
+     presentInfo.gameQueue->Signal(presentInfo.gameFence, ++gameFenceValue);
+     presentInfo.interpolationQueue->Wait(presentInfo.gameFence, gameFenceValue);
+@@ -1738,6 +1898,7 @@ void FrameInterpolationSwapChainDX12::copyUiResource()
+ HRESULT STDMETHODCALLTYPE FrameInterpolationSwapChainDX12::Present(UINT SyncInterval, UINT Flags)
+ {
+ 
++    const int64_t ffx15PresentStart = ffx15::qpcNow();
+     const UINT64 previousFramesSentForPresentation = framesSentForPresentation;
+ 
+     if (Flags & DXGI_PRESENT_TEST)
+@@ -1757,7 +1918,9 @@ HRESULT STDMETHODCALLTYPE FrameInterpolationSwapChainDX12::Present(UINT SyncInte
+     const bool runInterpolation        = interpolationEnabled && (fgCallbackConfigured || fgCommandListConfigured);
+ 
+     // Ensure presenter thread has signaled before applying any wait to the game queue
++    const int64_t ffx15WaitStart = ffx15::qpcNow();
+     waitForFenceValue(presentInfo.compositionFenceCPU, previousFramesSentForPresentation);
++    ffx15::waitStats().comp += ffx15::qpcNow() - ffx15WaitStart;
+     presentInfo.gameQueue->Wait(presentInfo.compositionFenceGPU, previousFramesSentForPresentation);
+ 
+     // Verify integrity of internal Ui resource
+@@ -1772,7 +1935,9 @@ HRESULT STDMETHODCALLTYPE FrameInterpolationSwapChainDX12::Present(UINT SyncInte
+     previousFrameWasInterpolated = runInterpolation;
+     if (runInterpolation)
+     {
++        const int64_t ffx15InterpStart = ffx15::qpcNow();
+         WaitForSingleObject(presentInfo.interpolationEvent, INFINITE);
++        ffx15::waitStats().interp += ffx15::qpcNow() - ffx15InterpStart;
+ 
+         presentInterpolated(SyncInterval, Flags);
+     }
+@@ -1808,7 +1973,10 @@ HRESULT STDMETHODCALLTYPE FrameInterpolationSwapChainDX12::Present(UINT SyncInte
+ 
+     LeaveCriticalSection(&criticalSection);
+ 
++    const int64_t ffx15BufferStart = ffx15::qpcNow();
+     waitForFenceValue(presentInfo.replacementBufferFence, replacementSwapBuffers[replacementSwapBufferIndex].availabilityFenceValue, INFINITE, presentInfo.waitCallback);
++    ffx15::waitStats().buffer += ffx15::qpcNow() - ffx15BufferStart;
++    ffx15::presentEnd(ffx15PresentStart);
+ 
+     return S_OK;
+ }
