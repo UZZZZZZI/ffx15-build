@@ -21,10 +21,10 @@ jobs:
         shell: bash
         run: |
           cd sdk-src
-          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_swapchain.patch
-          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_experiments.patch
-          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_skipfi.patch
-          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_diag2.patch
+          git apply --ignore-whitespace --whitespace=nowarn ../patches/01-swapchain.patch
+          git apply --ignore-whitespace --whitespace=nowarn ../patches/02-experiments.patch
+          git apply --ignore-whitespace --whitespace=nowarn ../patches/03-skipfi.patch
+          git apply --ignore-whitespace --whitespace=nowarn ../patches/04-diag2.patch
           git diff --stat
 
       # AMD documents a build error with CMake 3.31+, so use 3.30.5 from pip.
