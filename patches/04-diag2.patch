@@ -1,0 +1,113 @@
+diff --git a/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp b/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
+index 64212d2..d182bdb 100644
+--- a/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
++++ b/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp
+@@ -287,6 +287,56 @@ namespace ffx15
+         if (s.variance >= 0.0)
+             p.varianceFactor = s.variance;
+     }
++
++    // ---- presenter thread time budget (diag=1) ----
++    // Where does the presenter thread spend each second? The five numbers add up to about 1000 ms.
++    //   idle        waiting for the next frame to present
++    //   composite   CPU time recording the UI composition
++    //   gpuWait     waiting for the GPU to finish composing the frame
++    //   pacing      waiting for the target present time
++    //   dxgiPresent time inside IDXGISwapChain::Present (this is where the compositor / display
++    //               path can make it block)
++    struct PresenterStats
++    {
++        int64_t idle, composite, gpuWait, pacing, dxgi, windowStart;
++        UINT    presents;
++    };
++
++    static PresenterStats& presenterStats()
++    {
++        static PresenterStats p = {};
++        return p;
++    }
++
++    static void presenterFlush()
++    {
++        Settings& s = settings();
++        if (!s.logEnabled || !s.diag)
++            return;
++        PresenterStats& p   = presenterStats();
++        const int64_t   now = qpcNow();
++        if (p.windowStart == 0)
++            p.windowStart = now;
++        if (qpcToMs(now - p.windowStart) >= 1000.0 && p.presents > 0)
++        {
++            logLine("presenter ms/s: idle=%.0f composite=%.0f gpuWait=%.0f pacing=%.0f dxgiPresent=%.0f (presents=%u, dxgiPresent avg %.2f ms)\n",
++                    qpcToMs(p.idle), qpcToMs(p.composite), qpcToMs(p.gpuWait), qpcToMs(p.pacing), qpcToMs(p.dxgi), p.presents, qpcToMs(p.dxgi) / double(p.presents));
++            p             = PresenterStats{};
++            p.windowStart = now;
++        }
++    }
++
++    // Logs the DXGI present parameters when they change (sync interval, tearing flag, fullscreen).
++    static void logPresentParams(UINT syncInterval, UINT flags, bool exclusiveFullscreen)
++    {
++        static int  lastKey = -1;
++        const int   key     = int(syncInterval) | (int(flags) << 4) | (exclusiveFullscreen ? 0x40000000 : 0);
++        if (key != lastKey)
++        {
++            lastKey = key;
++            logLine("present params t=%llu: syncInterval=%u flags=0x%x exclusiveFullscreen=%d\n", (unsigned long long)GetTickCount64(), syncInterval, flags, exclusiveFullscreen ? 1 : 0);
++        }
++    }
+ }  // namespace ffx15
+ #pragma warning(pop)
+ 
+@@ -663,6 +713,7 @@ void presentToSwapChain(FrameinterpolationPresentInfo* presenter, PacingData* pa
+         }
+     }
+ 
++    ffx15::logPresentParams(uSyncInterval, uFlags, bExclusiveFullscreen);
+     presenter->swapChain->Present(uSyncInterval, uFlags);
+ 
+     // tick frames sent for presentation
+@@ -691,7 +742,9 @@ DWORD WINAPI presenterThread(LPVOID param)
+         while (!presenter->shutdown)
+         {
+ 
++            const int64_t ffx15IdleStart = ffx15::qpcNow();
+             WaitForSingleObject(presenter->pacerEvent, INFINITE);
++            ffx15::presenterStats().idle += ffx15::qpcNow() - ffx15IdleStart;
+ 
+             if (!presenter->shutdown)
+             {
+@@ -713,7 +766,9 @@ DWORD WINAPI presenterThread(LPVOID param)
+                         const PacingData::FrameInfo& frameInfo = entry.frames[frameType];
+                         if (frameInfo.doPresent)
+                         {
++                            const int64_t ffx15CompStart = ffx15::qpcNow();
+                             compositeSwapChainFrame(presenter, &entry, frameType);
++                            ffx15::presenterStats().composite += ffx15::qpcNow() - ffx15CompStart;
+ 
+                             // signal replacement buffer availability
+                             if (frameInfo.presentIndex == entry.replacementBufferFenceSignal)
+@@ -733,15 +788,23 @@ DWORD WINAPI presenterThread(LPVOID param)
+                             }
+ 
+                             // pacing without composition
++                            const int64_t ffx15GpuStart = ffx15::qpcNow();
+                             waitForFenceValue(presenter->compositionFenceGPU, frameInfo.presentIndex);
++                            ffx15::presenterStats().gpuWait += ffx15::qpcNow() - ffx15GpuStart;
+                             uint64_t targetQpc = presenter->previousPresentQpc + frameInfo.presentQpcDelta;
++                            const int64_t ffx15PaceStart = ffx15::qpcNow();
+                             waitForPerformanceCount(targetQpc, qpcFrequency, timerCaps.wPeriodMin, presenter->hybridSpinTime);
++                            ffx15::presenterStats().pacing += ffx15::qpcNow() - ffx15PaceStart;
+ 
+                             int64_t currentPresentQPC;
+                             QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&currentPresentQPC));
+                             presenter->previousPresentQpc = currentPresentQPC;
+ 
++                            const int64_t ffx15PresentStart2 = ffx15::qpcNow();
+                             presentToSwapChain(presenter, &entry, (PacingData::FrameType)frameType);
++                            ffx15::presenterStats().dxgi += ffx15::qpcNow() - ffx15PresentStart2;
++                            ffx15::presenterStats().presents++;
++                            ffx15::presenterFlush();
+                         }
+                     }
+ 

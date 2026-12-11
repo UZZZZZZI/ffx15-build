@@ -1,13 +1,23 @@
-name: Build patched FSR frame generation DLL
+name: Build DLL
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: "Which build? stable = the released one. The others add experimental patches on top."
+        type: choice
+        default: stable
+        options:
+          - stable
+          - experimental
+          - skipfi
+          - diag2
 
 jobs:
   build:
     runs-on: windows-2022
     steps:
-      - name: Checkout this repo (contains the patch)
+      - name: Checkout this repo (contains the patches)
         uses: actions/checkout@v4
 
       - name: Checkout AMD FidelityFX SDK v1.1.4
@@ -17,11 +27,20 @@ jobs:
           ref: v1.1.4
           path: sdk-src
 
-      - name: Apply the ffx15 patch
+      - name: Apply the patches for the chosen variant
         shell: bash
         run: |
           cd sdk-src
-          git apply --ignore-whitespace --whitespace=nowarn ../ffx15_swapchain.patch
+          case "${{ inputs.variant }}" in
+            stable)       list="01-swapchain" ;;
+            experimental) list="01-swapchain 02-experiments" ;;
+            skipfi)       list="01-swapchain 02-experiments 03-skipfi" ;;
+            diag2)        list="01-swapchain 02-experiments 03-skipfi 04-diag2" ;;
+          esac
+          for p in $list; do
+            echo "applying $p"
+            git apply --ignore-whitespace --whitespace=nowarn ../patches/$p.patch
+          done
           git diff --stat
 
       # AMD documents a build error with CMake 3.31+, so use 3.30.5 from pip.
@@ -74,5 +93,5 @@ jobs:
       - name: Upload the DLL
         uses: actions/upload-artifact@v4
         with:
-          name: ffx15-dll
+          name: ffx15-dll-${{ inputs.variant }}
           path: out/

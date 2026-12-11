@@ -82,7 +82,7 @@ reduce the added input delay (not measured, see [Limitations](#limitations)).
 
 ## How it works
 
-The patch (`ffx15_swapchain.patch`) changes one code path in
+The stable patch (`patches/01-swapchain.patch`) changes one code path in
 `sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp`
 of AMD's FidelityFX SDK, tag `v1.1.4`:
 
@@ -91,6 +91,13 @@ of AMD's FidelityFX SDK, tag `v1.1.4`:
 - The pattern decides, per real frame, whether the generated frame is presented or
   discarded.
 - AMD's own pacing thread then spaces the presented frames as usual.
+
+### Why not toggle frame generation on and off per frame?
+
+That was tried first (as a small DLL wrapper) and it stutters badly. In AMD's
+source, changing the enabled flag makes the swapchain wait for all pending
+presents and stop and restart its worker threads. Doing that every frame stalls
+the GPU. Discarding the generated frame inside the swapchain avoids it.
 
 ## Limitations
 
@@ -122,22 +129,30 @@ of AMD's FidelityFX SDK, tag `v1.1.4`:
 
 Reports for other games and GPUs are welcome as issues.
 
+## Experimental builds
+
+The repo also builds experimental variants (see [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+The most interesting one is `skipfi`: on frames whose generated frame is discarded it also skips
+the interpolation work that only produces that frame. In one comparison on the tested setup the
+same spot went from about 112 to about 173 displayed FPS. It has not been checked for visual
+artifacts over long play yet, so it is not in the stable release.
+
 ## Build it yourself
 
-The release DLL is built by the workflow in this repo, so you can reproduce it:
+The released DLL is built by the workflow in this repo, so you can reproduce it:
 
 1. Fork this repo (public repos get free build minutes).
-2. Open **Actions → Build patched FSR frame generation DLL → Run workflow**.
-3. Download the **ffx15-dll** artifact when it finishes (a zip with
+2. Open **Actions → Build DLL → Run workflow**, pick a variant (`stable` is the released one) and run it.
+3. Download the **ffx15-dll-<variant>** artifact when it finishes (a zip with
    `amd_fidelityfx_dx12.dll`, the same layout as the release's `ffx15-dll.zip`).
 
-The workflow checks out AMD's SDK at `v1.1.4`, applies `ffx15_swapchain.patch`, and
-builds the DX12 API DLL with CMake. Details that matter:
+The workflow checks out AMD's SDK at `v1.1.4`, applies the patches from `patches/` for the chosen
+variant, and builds the DX12 API DLL with CMake. Details that matter:
 
 - CMake is pinned to 3.30.5, because AMD lists a build error with CMake 3.31+.
 - The SDK is copied to a short path (`C:\s`) before building, because AMD warns
   about Windows path length limits.
-- The patch is applied with `--ignore-whitespace`, because Windows checkouts use
+- The patches are applied with `--ignore-whitespace`, because Windows checkouts use
   CRLF line endings.
 
 ## Credits and license
